@@ -123,7 +123,7 @@ IS_FLEX = SHAPE.endswith(".Flex")
 if not IS_FLEX:
     SHAPE_CONFIGS = [(0, 0)]
 BOOT_VOLUME_GB = int(env("BOOT_VOLUME_GB", "100"))
-DISPLAY_NAME = env("DISPLAY_NAME", "free-arm-server")
+DISPLAY_NAME = env("DISPLAY_NAME", "looope_primary_server")
 OS_NAME = env("OS_NAME", "Canonical Ubuntu")
 OS_VERSION = env("OS_VERSION", "24.04")
 
