@@ -7,14 +7,16 @@ name: OCI A1 Sniper
 
 on:
   schedule:
-    # Every 15 min. GitHub cron is best-effort and can start a few minutes late.
-    - cron: "*/15 * * * *"
+    # Every 30 min. Each run keeps trying for ~25 min, so runs do not pile up.
+    # GitHub cron is best-effort and can start a few minutes late.
+    - cron: "*/30 * * * *"
   workflow_dispatch:
 
 permissions:
   contents: read
   actions: write # lets the job disable this workflow after success
 
+# Only one run at a time: overlapping runs share Oracle's rate limit.
 concurrency:
   group: oci-sniper
   cancel-in-progress: false
@@ -22,7 +24,8 @@ concurrency:
 jobs:
   snipe:
     runs-on: ubuntu-latest
-    timeout-minutes: 35
+    # RUN_MINUTES (25) + up to 10 min waiting for RUNNING + setup headroom
+    timeout-minutes: 40
     steps:
       - uses: actions/checkout@v7
         with:
@@ -53,6 +56,7 @@ jobs:
           SMTP_PASS: ${{ secrets.SMTP_PASS }}
           EMAIL_TO: ${{ secrets.EMAIL_TO }}
           # --- optional tuning (not secret, visible in logs) ---
+          # Empty values fall back to the defaults in oracle_sniper.py.
           OCI_REGION: ${{ vars.OCI_REGION }}
           SHAPE: ${{ vars.SHAPE }}
           SHAPE_CONFIGS: ${{ vars.SHAPE_CONFIGS }}
@@ -60,10 +64,13 @@ jobs:
           DISPLAY_NAME: ${{ vars.DISPLAY_NAME }}
           RUN_MINUTES: ${{ vars.RUN_MINUTES }}
           RETRY_INTERVAL_SECONDS: ${{ vars.RETRY_INTERVAL_SECONDS }}
+          RATE_LIMIT_BASE_SECONDS: ${{ vars.RATE_LIMIT_BASE_SECONDS }}
+          RATE_LIMIT_MAX_SECONDS: ${{ vars.RATE_LIMIT_MAX_SECONDS }}
+          NOTIFY_ON_NO_CAPACITY: ${{ vars.NOTIFY_ON_NO_CAPACITY }}
         run: python oracle_sniper.py
 
       - name: Disable this workflow (instance obtained)
         if: steps.snipe.outputs.done == 'true'
         env:
           GH_TOKEN: ${{ github.token }}
-        run: gh workflow disable oci-sniper.yml --repo "${{ github.repository }}"
+        run: gh workflow disable "${{ github.workflow }}" --repo "${{ github.repository }}"
