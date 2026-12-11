@@ -5,6 +5,11 @@ Keeps trying to launch a VM.Standard.A1.Flex instance until Oracle has capacity,
 then emails you the details. Designed to run from GitHub Actions on a cron, but
 works the same on any Linux box.
 
+You get an email when the script:
+  - creates the instance (full details),
+  - stops because of an error, a limit problem, or a cancellation,
+  - finishes a run without capacity (only if NOTIFY_ON_NO_CAPACITY=true).
+
 SAFE FOR PUBLIC REPOS: GitHub Actions logs of a public repo are public, so this
 script never prints OCIDs, IPs, emails or names of your resources. Everything
 it logs goes through redact(), and the sensitive details are sent only by email.
@@ -13,7 +18,9 @@ All configuration comes from environment variables (see README.md).
 """
 
 import os
+import random
 import re
+import signal
 import smtplib
 import sys
 import time
@@ -22,6 +29,7 @@ from email.message import EmailMessage
 import oci
 
 IN_GITHUB = os.environ.get("GITHUB_ACTIONS") == "true"
+START_TIME = time.time()
 
 # --------------------------------------------------------------------------- #
 # Redaction - nothing identifying may reach the (public) log
@@ -55,8 +63,80 @@ def log(msg):
     print(f"[{time.strftime('%H:%M:%S')}] {redact(msg)}", flush=True)
 
 
+# --------------------------------------------------------------------------- #
+# Config helpers
+# --------------------------------------------------------------------------- #
+
+
+def env(name, default=None, required=False):
+    value = os.environ.get(name, "").strip()
+    if not value:
+        if required:
+            fail(f"Missing required setting: {name}")
+        return default
+    return value
+
+
+def env_bool(name, default=False):
+    value = env(name)
+    if value is None:
+        return default
+    return value.lower() in ("1", "true", "yes", "on")
+
+
+# --------------------------------------------------------------------------- #
+# Notifications (read first so that fail() can always send a stop message)
+# --------------------------------------------------------------------------- #
+
+SMTP_HOST = env("SMTP_HOST", "smtp.gmail.com")
+SMTP_PORT = int(env("SMTP_PORT", "465"))
+SMTP_USER = env("SMTP_USER")
+SMTP_PASS = env("SMTP_PASS")
+EMAIL_TO = env("EMAIL_TO", SMTP_USER)
+# A run that ends without capacity is normal. Emailing every run (every ~30 min)
+# gets noisy, so it is off by default. Errors and cancellations always email.
+NOTIFY_ON_NO_CAPACITY = env_bool("NOTIFY_ON_NO_CAPACITY", False)
+
+
+def send_email(subject, body):
+    if not (SMTP_USER and SMTP_PASS and EMAIL_TO):
+        log("Email not configured (SMTP_USER / SMTP_PASS / EMAIL_TO) - skipping email.")
+        return
+    msg = EmailMessage()
+    msg["Subject"] = subject
+    msg["From"] = SMTP_USER
+    msg["To"] = EMAIL_TO
+    msg.set_content(body)
+    try:
+        if SMTP_PORT == 465:
+            with smtplib.SMTP_SSL(SMTP_HOST, SMTP_PORT, timeout=20) as s:
+                s.login(SMTP_USER, SMTP_PASS)
+                s.send_message(msg)
+        else:
+            with smtplib.SMTP(SMTP_HOST, SMTP_PORT, timeout=20) as s:
+                s.starttls()
+                s.login(SMTP_USER, SMTP_PASS)
+                s.send_message(msg)
+        log("Email sent.")
+    except Exception as exc:  # never let email failure hide a created instance
+        log(f"Email failed: {type(exc).__name__}: {exc}")
+
+
+def notify_stop(reason, details=""):
+    """Email a 'the sniper stopped' message. Details are redacted."""
+    elapsed = int((time.time() - START_TIME) // 60)
+    body = (
+        f"The OCI sniper stopped: {reason}\n\n"
+        f"{redact(details)}\n\n"
+        f"Ran for about {elapsed} min.\n"
+        f"Time: {time.strftime('%Y-%m-%d %H:%M:%S %Z')}\n"
+    )
+    send_email(f"OCI sniper stopped: {reason}", body)
+
+
 def fail(msg):
     log(f"ERROR: {msg}")
+    notify_stop("error", msg)
     sys.exit(1)
 
 
@@ -68,15 +148,6 @@ def describe_error(err):
 # --------------------------------------------------------------------------- #
 # Config
 # --------------------------------------------------------------------------- #
-
-
-def env(name, default=None, required=False):
-    value = os.environ.get(name, "").strip()
-    if not value:
-        if required:
-            fail(f"Missing required setting: {name}")
-        return default
-    return value
 
 
 def parse_shapes(raw):
@@ -117,7 +188,7 @@ AVAILABILITY_DOMAIN = env("OCI_AVAILABILITY_DOMAIN")  # auto-detected if empty
 
 SHAPE = env("SHAPE", "VM.Standard.A1.Flex")
 # Tried in order on every attempt: biggest free size first, then smaller ones.
-SHAPE_CONFIGS = parse_shapes(env("SHAPE_CONFIGS", "2:12,1:6"))
+SHAPE_CONFIGS = parse_shapes(env("SHAPE_CONFIGS", "2:12,1:6,1:2"))
 # Fixed shapes (e.g. VM.Standard.E2.1.Micro) take no size; try them once per attempt.
 IS_FLEX = SHAPE.endswith(".Flex")
 if not IS_FLEX:
@@ -127,14 +198,10 @@ DISPLAY_NAME = env("DISPLAY_NAME", "looope_primary_server")
 OS_NAME = env("OS_NAME", "Canonical Ubuntu")
 OS_VERSION = env("OS_VERSION", "24.04")
 
-RETRY_INTERVAL = int(env("RETRY_INTERVAL_SECONDS", "60"))
+RETRY_INTERVAL = int(env("RETRY_INTERVAL_SECONDS", "120"))
 RUN_MINUTES = float(env("RUN_MINUTES", "25"))  # how long one run keeps trying
-
-SMTP_HOST = env("SMTP_HOST", "smtp.gmail.com")
-SMTP_PORT = int(env("SMTP_PORT", "465"))
-SMTP_USER = env("SMTP_USER")
-SMTP_PASS = env("SMTP_PASS")
-EMAIL_TO = env("EMAIL_TO", SMTP_USER)
+RATE_LIMIT_BASE = int(env("RATE_LIMIT_BASE_SECONDS", "120"))  # first 429 wait
+RATE_LIMIT_MAX = int(env("RATE_LIMIT_MAX_SECONDS", "1800"))   # never wait longer
 
 NO_RETRY = oci.retry.NoneRetryStrategy()
 
@@ -150,31 +217,29 @@ def set_github_output(key, value):
             fh.write(f"{key}={value}\n")
 
 
-def send_email(subject, body):
-    if not (SMTP_USER and SMTP_PASS and EMAIL_TO):
-        log("Email not configured (SMTP_USER / SMTP_PASS / EMAIL_TO) - skipping email.")
-        return
-    msg = EmailMessage()
-    msg["Subject"] = subject
-    msg["From"] = SMTP_USER
-    msg["To"] = EMAIL_TO
-    msg.set_content(body)
+def jitter(seconds):
+    """Randomize waits so retries never line up into a steady rhythm."""
+    return seconds * random.uniform(0.7, 1.3)
+
+
+def backoff_seconds(streak):
+    """Exponential backoff: ~2 min, 4, 8, 16, capped at RATE_LIMIT_MAX."""
+    return jitter(min(RATE_LIMIT_MAX, RATE_LIMIT_BASE * 2 ** streak))
+
+
+def retry_after_seconds(err):
+    """Honor the Retry-After header when Oracle sends one."""
+    headers = getattr(err, "headers", None) or {}
+    value = headers.get("retry-after") or headers.get("Retry-After")
     try:
-        if SMTP_PORT == 465:
-            with smtplib.SMTP_SSL(SMTP_HOST, SMTP_PORT, timeout=30) as s:
-                s.login(SMTP_USER, SMTP_PASS)
-                s.send_message(msg)
-        else:
-            with smtplib.SMTP(SMTP_HOST, SMTP_PORT, timeout=30) as s:
-                s.starttls()
-                s.login(SMTP_USER, SMTP_PASS)
-                s.send_message(msg)
-        log("Email sent.")
-    except Exception as exc:  # never let email failure hide a created instance
-        log(f"Email failed: {type(exc).__name__}: {exc}")
+        return float(value) if value else None
+    except (TypeError, ValueError):
+        return None
 
 
 def is_capacity_error(err):
+    # Oracle reports "Out of host capacity" as an HTTP 500, so this check must
+    # run BEFORE the generic 5xx handling.
     return "capacity" in f"{err.code} {err.message}".lower()
 
 
@@ -290,9 +355,13 @@ def run():
 
     deadline = time.time() + RUN_MINUTES * 60
     attempt = 0
+    rate_streak = 0  # consecutive throttled/erroring attempts, drives the backoff
+    stats = {"capacity": 0, "throttled": 0, "server_errors": 0}
+
     while True:
         attempt += 1
-        wait = RETRY_INTERVAL
+        wait = jitter(RETRY_INTERVAL)
+        throttled = False
         limit_hits = 0
 
         for ocpus, mem in SHAPE_CONFIGS:
@@ -316,27 +385,42 @@ def run():
             try:
                 inst = compute.launch_instance(details, retry_strategy=NO_RETRY).data
             except oci.exceptions.ServiceError as err:
+                # 1) Capacity first: Oracle sends it as HTTP 500.
                 if is_capacity_error(err):
+                    stats["capacity"] += 1
                     log(f"#{attempt} {size}: out of capacity")
-                    time.sleep(3)
+                    time.sleep(jitter(3))
                     continue
-                if err.status == 429:
-                    log(f"#{attempt} rate limited (429) - backing off")
-                    wait = RETRY_INTERVAL * 3
+
+                # 2) Rate limit or transient server error: back off and retry.
+                if err.status == 429 or err.status >= 500:
+                    if err.status == 429:
+                        stats["throttled"] += 1
+                        log(f"#{attempt} rate limited (429) - backing off")
+                    else:
+                        stats["server_errors"] += 1
+                        log(f"#{attempt} server error ({err.status}) - backing off")
+                    wait = max(backoff_seconds(rate_streak), retry_after_seconds(err) or 0)
+                    rate_streak += 1
+                    throttled = True
                     break
+
+                # 3) Quota problems.
                 if err.code == "LimitExceeded" or "limit" in (err.message or "").lower():
                     # Quota partly used elsewhere? A smaller size may still fit.
                     log(f"#{attempt} {size}: service limit exceeded")
                     limit_hits += 1
                     if limit_hits == len(SHAPE_CONFIGS):
-                        send_email(
-                            "OCI sniper stopped: limit exceeded",
+                        notify_stop(
+                            "limit exceeded",
                             f"Every size was refused with a limit error:\n{err.message}\n\n"
                             "You probably already use your free A1 quota on another instance.",
                         )
                         set_github_output("done", "true")
                         return
                     continue
+
+                # 4) Anything else (auth, bad request, ...) is a real error.
                 raise
 
             mask(inst.id)
@@ -366,16 +450,38 @@ def run():
             set_github_output("done", "true")
             return
 
+        if not throttled:
+            rate_streak = 0
+
         if time.time() + wait > deadline:
-            log(f"No capacity this run ({attempt} attempt(s)). Next scheduled run will retry.")
+            summary = (
+                f"No capacity this run after {attempt} attempt(s).\n"
+                f"Out of capacity: {stats['capacity']}, "
+                f"rate limited: {stats['throttled']}, "
+                f"server errors: {stats['server_errors']}.\n"
+                f"The next scheduled run will retry."
+            )
+            log(summary.replace("\n", " "))
+            if NOTIFY_ON_NO_CAPACITY:
+                notify_stop("no capacity this run", summary)
             return
         time.sleep(wait)
 
 
+def _on_sigterm(signum, frame):
+    # GitHub sends SIGTERM when a job is cancelled or times out.
+    raise KeyboardInterrupt
+
+
 def main():
+    signal.signal(signal.SIGTERM, _on_sigterm)
     # Never let a raw traceback reach the log: OCI errors embed OCIDs and URLs.
     try:
         run()
+    except KeyboardInterrupt:
+        log("Interrupted (cancelled or timed out).")
+        notify_stop("interrupted", "The run was cancelled or timed out before it finished.")
+        sys.exit(130)
     except oci.exceptions.ServiceError as err:
         hint = ""
         if err.status in (401, 404):
